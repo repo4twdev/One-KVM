@@ -67,6 +67,8 @@ struct BridgeJournal {
     version: u8,
     uplink: String,
     existing_bridge: bool,
+    #[serde(default)]
+    usb_interface: Option<String>,
     original_connection_uuid: Option<String>,
     bridge_profile_uuid: Option<String>,
     #[serde(default)]
@@ -130,9 +132,73 @@ impl NetworkBridgeRuntime {
         let interfaces = list_network_interfaces()?;
         let selected = select_bridge_candidate(&interfaces, requested)?;
 
+        if selected.interface_type == "bridge" {
+            return Self::activate_existing_bridge(&selected.name, usb_interface);
+        }
+
         prepare_device_for_network_manager(usb_interface, "ethernet")?;
 
         Self::activate_physical_uplink(&selected.name, &selected.connection, usb_interface)
+    }
+
+    fn activate_existing_bridge(bridge: &str, usb_interface: &str) -> Result<Self> {
+        if bridge == BRIDGE_IF || bridge == usb_interface {
+            return Err(AppError::BadRequest(format!(
+                "Invalid existing bridge interface {bridge}"
+            )));
+        }
+        if !is_existing_bridge_interface(bridge) {
+            return Err(AppError::BadRequest(format!(
+                "Bridge interface {bridge} is unavailable or uses unsupported VLAN filtering"
+            )));
+        }
+        let usb_sysfs = Path::new("/sys/class/net").join(usb_interface);
+        if !usb_sysfs.is_dir() {
+            return Err(AppError::Internal(format!(
+                "OTG USB interface {usb_interface} does not exist"
+            )));
+        }
+
+        let journal = BridgeJournal {
+            version: JOURNAL_VERSION,
+            uplink: bridge.to_string(),
+            existing_bridge: true,
+            usb_interface: Some(usb_interface.to_string()),
+            original_connection_uuid: None,
+            bridge_profile_uuid: None,
+            bridge_profile_name: None,
+            uplink_profile_uuid: None,
+            uplink_profile_name: None,
+            usb_profile_uuid: String::new(),
+            usb_profile_name: None,
+        };
+        write_journal(&journal)?;
+
+        let result: Result<()> = (|| {
+            // Keep NetworkManager from fighting over or running DHCP on the OTG USB port,
+            // and allow attaching immediately even before USB host carrier comes up.
+            if let Err(error) = run_nmcli(&["device", "set", usb_interface, "managed", "no"]) {
+                tracing::debug!(
+                    "Could not mark OTG USB interface {} as unmanaged by NetworkManager: {}",
+                    usb_interface,
+                    error
+                );
+            }
+            run_command("ip", &["link", "set", "dev", bridge, "up"])?;
+            run_command(
+                "ip",
+                &["link", "set", "dev", usb_interface, "master", bridge, "up"],
+            )?;
+            wait_for_bridge_port(bridge, usb_interface)?;
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => Ok(Self {
+                journal: RuntimeJournal::NetworkManager(journal),
+            }),
+            Err(error) => Err(restore_or_combine(&journal, error)),
+        }
     }
 
     fn activate_physical_uplink(
@@ -177,6 +243,7 @@ impl NetworkBridgeRuntime {
             version: JOURNAL_VERSION,
             uplink: uplink.to_string(),
             existing_bridge: false,
+            usb_interface: Some(usb_interface.to_string()),
             original_connection_uuid: Some(original_connection_uuid.clone()),
             bridge_profile_uuid: None,
             bridge_profile_name: Some(profiles.bridge_name.clone()),
@@ -381,7 +448,11 @@ pub fn list_network_interfaces() -> Result<Vec<NetworkInterfaceInfo>> {
         return list_netifd_interfaces();
     }
     let devices = enumerate_network_manager_devices()?;
-    Ok(bridge_candidates(devices, is_physical_network_interface))
+    Ok(bridge_candidates(
+        devices,
+        is_physical_network_interface,
+        is_existing_bridge_interface,
+    ))
 }
 
 fn list_netifd_interfaces() -> Result<Vec<NetworkInterfaceInfo>> {
@@ -508,15 +579,22 @@ fn parse_network_manager_devices(text: &str) -> Vec<NetworkManagerDevice> {
 fn bridge_candidates(
     devices: Vec<NetworkManagerDevice>,
     is_physical: impl Fn(&str) -> bool,
+    is_existing_bridge: impl Fn(&str) -> bool,
 ) -> Vec<NetworkInterfaceInfo> {
     devices
         .into_iter()
         .filter(|device| {
-            device.interface_type == "ethernet"
-                && device.state == "connected"
+            let connected = device.state == "connected"
                 && !device.connection.is_empty()
-                && device.connection != "--"
-                && is_physical(&device.name)
+                && device.connection != "--";
+            if !connected {
+                return false;
+            }
+            match device.interface_type.as_str() {
+                "ethernet" => is_physical(&device.name),
+                "bridge" => device.name != BRIDGE_IF && is_existing_bridge(&device.name),
+                _ => false,
+            }
         })
         .map(|device| NetworkInterfaceInfo {
             name: device.name,
@@ -532,10 +610,48 @@ fn bridge_candidates(
 }
 
 fn is_physical_network_interface(name: &str) -> bool {
-    Path::new("/sys/class/net")
-        .join(name)
-        .join("device")
-        .exists()
+    let path = Path::new("/sys/class/net").join(name);
+    path.join("device").exists() && !path.join("master").exists()
+}
+
+fn is_existing_bridge_interface(name: &str) -> bool {
+    if name == BRIDGE_IF {
+        return false;
+    }
+    let path = Path::new("/sys/class/net").join(name);
+    path.join("bridge").is_dir()
+        && !fs::read_to_string(path.join("bridge/vlan_filtering"))
+            .is_ok_and(|value| value.trim() == "1")
+}
+
+fn wait_for_bridge_port(bridge: &str, port: &str) -> Result<()> {
+    let brif_path = Path::new("/sys/class/net")
+        .join(bridge)
+        .join("brif")
+        .join(port);
+    let deadline = Instant::now() + NETWORK_MANAGER_DEVICE_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if brif_path.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(AppError::Internal(format!(
+        "OTG USB interface {port} did not attach to bridge {bridge} within {} seconds",
+        NETWORK_MANAGER_DEVICE_WAIT_TIMEOUT.as_secs()
+    )))
+}
+
+fn detach_bridge_port(port: &str) -> Result<()> {
+    let sysfs = Path::new("/sys/class/net").join(port);
+    if !sysfs.exists() {
+        return Ok(());
+    }
+    if sysfs.join("master").exists() {
+        run_command("ip", &["link", "set", "dev", port, "nomaster"])?;
+    }
+    run_command("ip", &["link", "set", "dev", port, "down"])?;
+    Ok(())
 }
 
 fn select_bridge_candidate<'a>(
@@ -546,7 +662,7 @@ fn select_bridge_candidate<'a>(
         return interfaces
             .iter()
             .filter(|item| item.bridge_supported)
-            .max_by_key(|item| item.has_default_route)
+            .max_by_key(|item| (item.has_default_route, item.interface_type == "ethernet"))
             .ok_or_else(|| {
                 AppError::Config(
                     "No connected Ethernet interface or supported bridge is available for OTG bridging"
@@ -597,7 +713,16 @@ fn restore_from_journal(journal: &BridgeJournal) -> Result<()> {
         }
     }
 
-    if !journal.existing_bridge {
+    if journal.existing_bridge {
+        if let Some(ref usb_interface) = journal.usb_interface {
+            if let Err(error) = detach_bridge_port(usb_interface) {
+                errors.push(format!(
+                    "failed to detach OTG USB interface {usb_interface} from bridge {}: {error}",
+                    journal.uplink
+                ));
+            }
+        }
+    } else {
         if let Err(error) = delete_bridge_interface() {
             errors.push(format!(
                 "failed to remove owned bridge interface {BRIDGE_IF}: {error}"
@@ -1019,6 +1144,7 @@ mod tests {
             version: JOURNAL_VERSION,
             uplink: "eth0".to_string(),
             existing_bridge: false,
+            usb_interface: Some("okvm-ncm0".to_string()),
             original_connection_uuid: Some("original-uuid".to_string()),
             bridge_profile_uuid: Some("bridge-uuid".to_string()),
             bridge_profile_name: Some("bridge-name".to_string()),
@@ -1030,7 +1156,31 @@ mod tests {
         let value = serde_json::to_string(&journal).unwrap();
         let decoded: BridgeJournal = serde_json::from_str(&value).unwrap();
         assert_eq!(decoded.uplink, "eth0");
+        assert_eq!(decoded.usb_interface.as_deref(), Some("okvm-ncm0"));
         assert_eq!(decoded.bridge_profile_uuid.as_deref(), Some("bridge-uuid"));
+    }
+
+    #[test]
+    fn existing_bridge_journal_round_trip() {
+        let journal = BridgeJournal {
+            version: JOURNAL_VERSION,
+            uplink: "share-br0".to_string(),
+            existing_bridge: true,
+            usb_interface: Some("okvm-ncm0".to_string()),
+            original_connection_uuid: None,
+            bridge_profile_uuid: None,
+            bridge_profile_name: None,
+            uplink_profile_uuid: None,
+            uplink_profile_name: None,
+            usb_profile_uuid: String::new(),
+            usb_profile_name: None,
+        };
+        let value = serde_json::to_string(&journal).unwrap();
+        let decoded: BridgeJournal = serde_json::from_str(&value).unwrap();
+        assert!(decoded.existing_bridge);
+        assert_eq!(decoded.uplink, "share-br0");
+        assert_eq!(decoded.usb_interface.as_deref(), Some("okvm-ncm0"));
+        assert_eq!(decoded.bridge_profile_uuid, None);
     }
 
     #[test]
@@ -1045,6 +1195,7 @@ mod tests {
             "usb_profile_uuid": "usb-uuid"
         }"#;
         let decoded: BridgeJournal = serde_json::from_str(value).unwrap();
+        assert_eq!(decoded.usb_interface, None);
         assert_eq!(decoded.bridge_profile_name, None);
         assert_eq!(decoded.uplink_profile_name, None);
         assert_eq!(decoded.usb_profile_name, None);
@@ -1103,11 +1254,16 @@ mod tests {
     }
 
     #[test]
-    fn bridge_candidates_only_keep_connected_physical_ethernet() {
+    fn bridge_candidates_keep_connected_physical_ethernet_and_existing_bridges() {
         let devices = vec![
             device("eth0", "ethernet", "connected", "one-kvm-otg-uplink", false),
+            device("share-br0", "bridge", "connected", "share-br0", false),
             device("wlx76012dc07213", "wifi", "connected", "Wi-Fi", true),
             device("okvm-br0", "bridge", "connected", "Bridge", true),
+            device("docker0", "bridge", "connected (externally)", "docker0", false),
+            device("vlan-br0", "bridge", "connected", "vlan-br0", false),
+            device("br-down", "bridge", "disconnected", "--", false),
+            device("br-noconn", "bridge", "connected", "--", false),
             device("usb0", "ethernet", "connected", "USB", false),
             device("lo", "loopback", "connected", "lo", false),
             device("bond0", "bond", "connected", "Bond", false),
@@ -1118,14 +1274,18 @@ mod tests {
             device("eth3", "ethernet", "connected", "", false),
         ];
 
-        let candidates = bridge_candidates(devices, |name| {
-            matches!(name, "eth0" | "eth1" | "eth2" | "eth3")
-        });
+        let candidates = bridge_candidates(
+            devices,
+            |name| matches!(name, "eth0" | "eth1" | "eth2" | "eth3"),
+            |name| matches!(name, "share-br0" | "okvm-br0" | "docker0" | "br-down" | "br-noconn"),
+        );
 
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].name, "eth0");
-        assert!(candidates[0].bridge_supported);
-        assert_eq!(candidates[0].reason, None);
+        assert_eq!(
+            candidates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["eth0", "share-br0"]
+        );
+        assert!(candidates.iter().all(|c| c.bridge_supported && c.reason.is_none()));
+        assert_eq!(candidates[1].interface_type, "bridge");
     }
 
     #[test]
@@ -1136,11 +1296,52 @@ mod tests {
                 device("eth1", "ethernet", "connected", "Wired 2", true),
             ],
             |_| true,
+            |_| false,
         );
 
         let selected = select_bridge_candidate(&candidates, "").unwrap();
 
         assert_eq!(selected.name, "eth1");
+    }
+
+    #[test]
+    fn bridge_selection_supports_existing_bridges() {
+        let only_bridge = bridge_candidates(
+            vec![device("share-br0", "bridge", "connected", "share-br0", false)],
+            |_| false,
+            |name| name == "share-br0",
+        );
+        assert_eq!(
+            select_bridge_candidate(&only_bridge, "").unwrap().name,
+            "share-br0"
+        );
+
+        let mixed = bridge_candidates(
+            vec![
+                device("eth0", "ethernet", "connected", "Wired 1", true),
+                device("share-br0", "bridge", "connected", "share-br0", false),
+            ],
+            |name| name == "eth0",
+            |name| name == "share-br0",
+        );
+        assert_eq!(select_bridge_candidate(&mixed, "").unwrap().name, "eth0");
+        assert_eq!(
+            select_bridge_candidate(&mixed, "share-br0").unwrap().name,
+            "share-br0"
+        );
+
+        let bridged_uplink = bridge_candidates(
+            vec![
+                device("eth0", "ethernet", "connected", "Wired 1", false),
+                device("br0", "bridge", "connected", "br0", true),
+            ],
+            |name| name == "eth0",
+            |name| name == "br0",
+        );
+        assert_eq!(
+            select_bridge_candidate(&bridged_uplink, "").unwrap().name,
+            "br0"
+        );
     }
 
     #[test]

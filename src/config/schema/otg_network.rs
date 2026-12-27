@@ -27,7 +27,7 @@ impl OtgNetworkDriverMode {
 pub struct OtgNetworkConfig {
     pub enabled: bool,
     pub driver_mode: OtgNetworkDriverMode,
-    /// Empty means select the connected NetworkManager Ethernet interface.
+    /// Empty means select a connected NetworkManager Ethernet interface or existing bridge.
     pub bridge_interface: String,
     /// Empty values are resolved from the machine identity at runtime.
     pub host_mac: String,
