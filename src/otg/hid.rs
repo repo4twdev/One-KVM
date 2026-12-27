@@ -61,6 +61,20 @@ impl HidFunctionType {
             HidFunctionType::ConsumerControl => CONSUMER_CONTROL,
         }
     }
+
+    /// Input-only HID functions (mice, consumer control, and keyboard without LED
+    /// output reports) do not need an interrupt OUT endpoint. Disabling it via
+    /// ConfigFS `no_out_endpoint` avoids exhausting hardware OUT endpoints on
+    /// UDCs with tight limits (e.g. RK3568 DWC3 has only 5 OUT endpoints) when
+    /// combining HID + MSD + OTG USB NIC.
+    pub fn no_out_endpoint(&self, keyboard_leds: bool) -> bool {
+        match self {
+            HidFunctionType::Keyboard => !keyboard_leds,
+            HidFunctionType::MouseRelative
+            | HidFunctionType::MouseAbsolute
+            | HidFunctionType::ConsumerControl => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +158,13 @@ impl GadgetFunction for HidFunction {
             self.func_type.report_desc(self.keyboard_leds),
         )?;
 
+        // Avoid allocating unused interrupt OUT endpoints on input-only HID
+        // functions (and on Keyboard when LED output reports are disabled).
+        // Older kernels that do not expose this ConfigFS attribute skip it.
+        if self.func_type.no_out_endpoint(self.keyboard_leds) {
+            let _ = write_file_if_exists(&func_path.join("no_out_endpoint"), "1")?;
+        }
+
         // Supported by the PiKVM HID kernel patch. Older kernels simply do
         // not expose this ConfigFS attribute.
         let _ = write_file_if_exists(&func_path.join("wakeup_on_write"), "1")?;
@@ -203,5 +224,35 @@ mod tests {
 
         let mouse = HidFunction::mouse_relative(1);
         assert_eq!(mouse.name(), "hid.usb1");
+    }
+
+    #[test]
+    fn test_hid_no_out_endpoint() {
+        assert!(HidFunctionType::Keyboard.no_out_endpoint(false));
+        assert!(!HidFunctionType::Keyboard.no_out_endpoint(true));
+        assert!(HidFunctionType::MouseRelative.no_out_endpoint(false));
+        assert!(HidFunctionType::MouseAbsolute.no_out_endpoint(false));
+        assert!(HidFunctionType::ConsumerControl.no_out_endpoint(false));
+    }
+
+    #[test]
+    fn test_hid_create_sets_no_out_endpoint_when_exposed() {
+        let dir = tempfile::tempdir().unwrap();
+        let gadget = dir.path();
+
+        for (func, expect) in [
+            (HidFunction::keyboard(0, false), "1\n"),
+            (HidFunction::keyboard(1, true), "0\n"),
+            (HidFunction::mouse_relative(2), "1\n"),
+            (HidFunction::mouse_absolute(3), "1\n"),
+            (HidFunction::consumer_control(4), "1\n"),
+        ] {
+            let func_dir = gadget.join("functions").join(func.name());
+            std::fs::create_dir_all(&func_dir).unwrap();
+            std::fs::write(func_dir.join("no_out_endpoint"), "0\n").unwrap();
+            func.create(gadget).unwrap();
+            let actual = std::fs::read_to_string(func_dir.join("no_out_endpoint")).unwrap();
+            assert_eq!(actual, expect, "unexpected no_out_endpoint for {}", func.name());
+        }
     }
 }
